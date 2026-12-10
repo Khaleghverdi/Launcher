@@ -1,0 +1,198 @@
+name: Build UltimMC for Windows (legacy MinGW)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - develop
+    paths:
+      - ".github/workflows/build-windows.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "launcher/**"
+      - "libraries/**"
+      - "depends/**"
+      - "buildconfig/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x86:
+    name: Windows x86 - Qt 5.6.3 / MinGW 4.9.2
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      # Qt 5.6.3 is intentionally retained because this is a legacy Qt 5
+      # codebase. aqt installs the matching 32-bit MinGW Qt package.
+      - name: Install Python and aqtinstall
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Qt 5.6.3 and MinGW 4.9.2
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check "aqtinstall==3.3.0"
+
+          # Fail with a useful message if the legacy package has disappeared
+          # from the Qt archive rather than failing later during compilation.
+          aqt list-qt windows desktop --arch 5.6.3
+          if ($LASTEXITCODE -ne 0) { throw "Could not query archived Qt 5.6.3 packages." }
+
+          aqt install-qt windows desktop 5.6.3 win32_mingw49 --outputdir C:\Qt
+          if ($LASTEXITCODE -ne 0) { throw "Could not install Qt 5.6.3 win32_mingw49." }
+
+          aqt list-tool windows desktop tools_mingw
+          if ($LASTEXITCODE -ne 0) { throw "Could not query Qt MinGW tools." }
+
+          aqt install-tool windows desktop tools_mingw qt.tools.win32_mingw492 --outputdir C:\Qt
+          if ($LASTEXITCODE -ne 0) { throw "Could not install MinGW 4.9.2." }
+
+          $qtRoot = "C:\Qt\5.6.3\win32_mingw49"
+          $mingwRoot = "C:\Qt\Tools\mingw492_32"
+          if (-not (Test-Path "$qtRoot\bin\qmake.exe")) { throw "Qt qmake.exe not found at $qtRoot." }
+          if (-not (Test-Path "$mingwRoot\bin\g++.exe")) { throw "MinGW g++.exe not found at $mingwRoot." }
+
+      - name: Set up Java 8 x86
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "8"
+          architecture: x86
+
+      # Upstream's Windows build notes require zlib 1.2+.
+      # Build it from source with the same MinGW compiler instead of relying
+      # on the old SourceForge binary downloads that failed in the previous run.
+      - name: Build zlib from source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.2.13 https://github.com/madler/zlib.git "$env:RUNNER_TEMP\zlib-src"
+          if ($LASTEXITCODE -ne 0) { throw "Could not download zlib source." }
+
+          $mingwBin = "C:\Qt\Tools\mingw492_32\bin"
+          $env:PATH = "$mingwBin;$env:PATH"
+          Push-Location "$env:RUNNER_TEMP\zlib-src"
+          try {
+            mingw32-make -f win32/Makefile.gcc -j2
+            if ($LASTEXITCODE -ne 0) { throw "Building zlib failed." }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $zlibRoot = "$env:RUNNER_TEMP\zlib-install"
+          New-Item -ItemType Directory -Force -Path "$zlibRoot\include","$zlibRoot\lib","$zlibRoot\bin" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\zlib-src\zlib.h","$env:RUNNER_TEMP\zlib-src\zconf.h" "$zlibRoot\include\"
+          Copy-Item "$env:RUNNER_TEMP\zlib-src\libz.a" "$zlibRoot\lib\"
+          if (Test-Path "$env:RUNNER_TEMP\zlib-src\zlib1.dll") {
+            Copy-Item "$env:RUNNER_TEMP\zlib-src\zlib1.dll" "$zlibRoot\bin\"
+          }
+          if (-not (Test-Path "$zlibRoot\lib\libz.a")) { throw "zlib import/static library was not produced." }
+          "ZLIB_ROOT=$zlibRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Download OpenSSL 1.0.2g x86
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\openssl-1.0.2g-i386-win32.zip"
+          $url = "https://github.com/IndySockets/OpenSSL-Binaries/raw/master/Archive/openssl-1.0.2g-i386-win32.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 100000) {
+            throw "OpenSSL archive download appears incomplete."
+          }
+
+          $dest = "$env:RUNNER_TEMP\openssl"
+          Expand-Archive -Path $archive -DestinationPath $dest -Force
+          $dlls = Get-ChildItem $dest -Recurse -File
+          foreach ($name in @("libeay32.dll","ssleay32.dll")) {
+            if (-not ($dlls | Where-Object Name -eq $name)) {
+              throw "Expected OpenSSL runtime DLL $name was not found."
+            }
+          }
+          "OPENSSL_ROOT=$dest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          $qtRoot = "C:\Qt\5.6.3\win32_mingw49"
+          $mingwRoot = "C:\Qt\Tools\mingw492_32"
+          $env:PATH = "$qtRoot\bin;$mingwRoot\bin;$env:ZLIB_ROOT\bin;$env:OPENSSL_ROOT;$env:PATH"
+
+          cmake --version
+          cmake -S . -B build -G "MinGW Makefiles" `
+            "-DCMAKE_C_COMPILER=$mingwRoot\bin\gcc.exe" `
+            "-DCMAKE_CXX_COMPILER=$mingwRoot\bin\g++.exe" `
+            "-DCMAKE_BUILD_TYPE=Release" `
+            "-DCMAKE_INSTALL_PREFIX=$env:GITHUB_WORKSPACE\dist" `
+            "-DCMAKE_PREFIX_PATH=$qtRoot" `
+            "-DQt5_DIR=$qtRoot\lib\cmake\Qt5" `
+            "-DZLIB_INCLUDE_DIR=$env:ZLIB_ROOT\include" `
+            "-DZLIB_LIBRARY=$env:ZLIB_ROOT\lib\libz.a" `
+            "-DOPENSSL_ROOT_DIR=$env:OPENSSL_ROOT" `
+            "-DLauncher_LAYOUT=win-bundle" `
+            "-DLauncher_BUILD_PLATFORM=windows"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed." }
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          $qtRoot = "C:\Qt\5.6.3\win32_mingw49"
+          $mingwRoot = "C:\Qt\Tools\mingw492_32"
+          $env:PATH = "$qtRoot\bin;$mingwRoot\bin;$env:ZLIB_ROOT\bin;$env:OPENSSL_ROOT;$env:PATH"
+
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
+
+      - name: Install and assemble portable bundle
+        shell: pwsh
+        run: |
+          $qtRoot = "C:\Qt\5.6.3\win32_mingw49"
+          $mingwRoot = "C:\Qt\Tools\mingw492_32"
+          $env:PATH = "$qtRoot\bin;$mingwRoot\bin;$env:ZLIB_ROOT\bin;$env:OPENSSL_ROOT;$env:PATH"
+
+          cmake --install build
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed." }
+
+          $dist = "$env:GITHUB_WORKSPACE\dist"
+          $exe = Get-ChildItem $dist -Recurse -Filter "UltimMC.exe" | Select-Object -First 1
+          if (-not $exe) {
+            Get-ChildItem $dist -Recurse -File | Select-Object -First 80 FullName
+            throw "UltimMC.exe was not found in the install output. Check the project's configured executable name."
+          }
+
+          # Deploy Qt plugins and compiler runtime DLLs next to the executable.
+          & "$qtRoot\bin\windeployqt.exe" --release --no-translations --dir $exe.DirectoryName $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed." }
+
+          # The legacy launcher expects the OpenSSL 1.0.x DLL names.
+          $opensslDlls = Get-ChildItem $env:OPENSSL_ROOT -Recurse -File |
+            Where-Object { $_.Name -in @("libeay32.dll","ssleay32.dll") }
+          foreach ($dll in $opensslDlls) {
+            Copy-Item $dll.FullName $exe.DirectoryName -Force
+          }
+
+          if (Test-Path "$env:ZLIB_ROOT\bin\zlib1.dll") {
+            Copy-Item "$env:ZLIB_ROOT\bin\zlib1.dll" $exe.DirectoryName -Force
+          }
+
+          if (-not (Test-Path $exe.FullName)) { throw "Final executable is missing." }
+
+      - name: Upload Windows x86 artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: UltimMC-Windows-x86
+          path: dist/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
