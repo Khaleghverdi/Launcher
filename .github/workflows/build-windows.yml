@@ -1,0 +1,193 @@
+name: Build UltimMC for Windows (legacy toolchain)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - develop
+    paths:
+      - ".github/workflows/build-windows.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "launcher/**"
+      - "libraries/**"
+      - "buildconfig/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows x86 (Qt 5.6.3 / MinGW 4.9.2)
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Cache legacy Qt toolchain
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: D:\Qt
+          key: windows-qt-5.6.3-win32-mingw49-mingw492-v1
+
+      - name: Install aqtinstall
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "aqtinstall==3.1.21"
+
+      - name: Install Qt 5.6.3 and MinGW 4.9.2
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m aqt install-qt windows desktop 5.6.3 win32_mingw49 --outputdir D:\Qt
+          python -m aqt install-tool windows desktop tools_mingw qt.tools.win32_mingw492 --outputdir D:\Qt
+
+      - name: Install CMake 3.30.4
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\cmake.zip"
+          $destination = "$env:RUNNER_TEMP\cmake"
+          Invoke-WebRequest `
+            -Uri "https://github.com/Kitware/CMake/releases/download/v3.30.4/cmake-3.30.4-windows-x86_64.zip" `
+            -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $destination -Force
+          $cmakeBin = Get-ChildItem $destination -Directory | Select-Object -First 1
+          "$($cmakeBin.FullName)\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Set up Java 8 x86
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8"
+          architecture: x86
+
+      - name: Download zlib 1.2.3 (legacy MinGW-compatible package)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\zlib" | Out-Null
+          Invoke-WebRequest `
+            -Uri "https://downloads.sourceforge.net/project/gnuwin32/zlib/1.2.3/zlib-1.2.3-bin.zip" `
+            -OutFile "$env:RUNNER_TEMP\zlib-bin.zip"
+          Invoke-WebRequest `
+            -Uri "https://downloads.sourceforge.net/project/gnuwin32/zlib/1.2.3/zlib-1.2.3-lib.zip" `
+            -OutFile "$env:RUNNER_TEMP\zlib-lib.zip"
+          Expand-Archive "$env:RUNNER_TEMP\zlib-bin.zip" "$env:GITHUB_WORKSPACE\zlib" -Force
+          Expand-Archive "$env:RUNNER_TEMP\zlib-lib.zip" "$env:GITHUB_WORKSPACE\zlib" -Force
+
+      - name: Download OpenSSL 1.0.2u x86 runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\OpenSSL" | Out-Null
+          Invoke-WebRequest `
+            -Uri "https://github.com/IndySockets/OpenSSL-Binaries/raw/master/Archive/openssl-1.0.2u-i386-win32.zip" `
+            -OutFile "$env:RUNNER_TEMP\openssl.zip"
+          Expand-Archive "$env:RUNNER_TEMP\openssl.zip" "$env:GITHUB_WORKSPACE\OpenSSL" -Force
+          $sslDlls = Get-ChildItem "$env:GITHUB_WORKSPACE\OpenSSL" -Recurse -Include libeay32.dll,ssleay32.dll
+          if (($sslDlls.Name -notcontains "libeay32.dll") -or ($sslDlls.Name -notcontains "ssleay32.dll")) {
+            throw "Expected OpenSSL 1.0.2 DLLs were not found in the archive."
+          }
+
+      - name: Normalize legacy submodule location
+        shell: pwsh
+        run: |
+          # This branch's .gitmodules maps libnbtplusplus to depends/libnbtplusplus,
+          # while the top-level CMakeLists expects libraries/libnbtplusplus.
+          $oldPath = Join-Path $env:GITHUB_WORKSPACE "depends\libnbtplusplus"
+          $newPath = Join-Path $env:GITHUB_WORKSPACE "libraries\libnbtplusplus"
+          if ((Test-Path $oldPath) -and -not (Test-Path $newPath)) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $newPath) | Out-Null
+            Move-Item $oldPath $newPath
+          }
+          if (-not (Test-Path (Join-Path $newPath "CMakeLists.txt"))) {
+            throw "libnbtplusplus was not found at libraries/libnbtplusplus. Check the submodule layout."
+          }
+          if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE "libraries\quazip\CMakeLists.txt"))) {
+            throw "The quazip submodule is missing."
+          }
+
+      - name: Configure
+        shell: pwsh
+        env:
+          QT_ROOT: D:\Qt\5.6.3\win32_mingw49
+          MINGW_ROOT: D:\Qt\Tools\mingw492_32
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:MINGW_ROOT\bin;$env:GITHUB_WORKSPACE\zlib\bin;$env:GITHUB_WORKSPACE\OpenSSL;$env:PATH"
+          $installDir = "D:\UltimMC\UltimMC"
+          New-Item -ItemType Directory -Force -Path "build" | Out-Null
+          cmake -S . -B build -G "MinGW Makefiles" `
+            "-DCMAKE_C_COMPILER=$env:MINGW_ROOT\bin\gcc.exe" `
+            "-DCMAKE_CXX_COMPILER=$env:MINGW_ROOT\bin\g++.exe" `
+            "-DCMAKE_BUILD_TYPE=Release" `
+            "-DCMAKE_INSTALL_PREFIX=$installDir" `
+            "-DCMAKE_PREFIX_PATH=$env:QT_ROOT" `
+            "-DQt5_DIR=$env:QT_ROOT\lib\cmake\Qt5" `
+            "-DLauncher_LAYOUT=win-bundle" `
+            "-DLauncher_BUILD_PLATFORM=win32" `
+            "-DLauncher_BUG_TRACKER_URL=https://github.com/Khaleghverdi/Launcher/issues" `
+            "-DLauncher_EMBED_SECRETS=ON"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+
+      - name: Compile
+        shell: pwsh
+        env:
+          QT_ROOT: D:\Qt\5.6.3\win32_mingw49
+          MINGW_ROOT: D:\Qt\Tools\mingw492_32
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:MINGW_ROOT\bin;$env:GITHUB_WORKSPACE\zlib\bin;$env:GITHUB_WORKSPACE\OpenSSL;$env:PATH"
+          mingw32-make -C build -j2
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed with exit code $LASTEXITCODE" }
+
+      - name: Run tests
+        shell: pwsh
+        env:
+          QT_ROOT: D:\Qt\5.6.3\win32_mingw49
+          MINGW_ROOT: D:\Qt\Tools\mingw492_32
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:MINGW_ROOT\bin;$env:GITHUB_WORKSPACE\zlib\bin;$env:GITHUB_WORKSPACE\OpenSSL;$env:PATH"
+          mingw32-make -C build test
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed with exit code $LASTEXITCODE" }
+
+      - name: Install and assemble portable bundle
+        shell: pwsh
+        env:
+          QT_ROOT: D:\Qt\5.6.3\win32_mingw49
+          MINGW_ROOT: D:\Qt\Tools\mingw492_32
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:MINGW_ROOT\bin;$env:GITHUB_WORKSPACE\zlib\bin;$env:GITHUB_WORKSPACE\OpenSSL;$env:PATH"
+          mingw32-make -C build install
+          if ($LASTEXITCODE -ne 0) { throw "Install failed with exit code $LASTEXITCODE" }
+
+          $installDir = "D:\UltimMC\UltimMC"
+          $sslFiles = Get-ChildItem "$env:GITHUB_WORKSPACE\OpenSSL" -Recurse -Include libeay32.dll,ssleay32.dll
+          foreach ($file in $sslFiles) {
+            Copy-Item $file.FullName $installDir -Force
+          }
+
+          # Keep zlib's runtime DLL beside the launcher if the package provides one.
+          $zlibDll = Get-ChildItem "$env:GITHUB_WORKSPACE\zlib" -Recurse -Filter zlib1.dll | Select-Object -First 1
+          if ($zlibDll) { Copy-Item $zlibDll.FullName $installDir -Force }
+
+          if (-not (Test-Path "$installDir\UltimMC.exe")) {
+            throw "UltimMC.exe was not produced in the install directory."
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltimMC-Windows-x86
+          path: D:\UltimMC\UltimMC
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
